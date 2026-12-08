@@ -17,7 +17,7 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: SHOP_CONTACT
-        value: streetshop37
+        value: streetshopman
       - key: DELIVERY_FEE
         value: "0"
     # Данные и фото хранятся в Neon (DATABASE_URL) — Persistent Disk не нужен.

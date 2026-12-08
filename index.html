@@ -1300,7 +1300,7 @@
     </div>
     <button class="hero-cta" id="contactBtn">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4 3 11l6 2.5L11.5 20 14 15l5 3.5L21 4Z"/></svg>
-      Связаться с администратором
+      Связаться с менеджером
     </button>
   </section>
 
@@ -1339,7 +1339,7 @@
   <footer class="foot">
     <span class="logo-mark" role="img" aria-label="Street Shop"><span class="logo-disc"></span></span>
     <p><span class="age-mark">18+</span>Продукция содержит никотин, который вызывает зависимость. Только для лиц старше 18 лет.</p>
-    <p style="margin-top:8px;">Вопросы и заказы: <a href="#" id="footContact">@streetshop37</a><br>Новости и акции: <a href="https://t.me/streetshop37" id="footChannel" target="_blank" rel="noopener" onclick="if(window.Telegram&&Telegram.WebApp&&Telegram.WebApp.openTelegramLink){Telegram.WebApp.openTelegramLink(this.href);return false;}">t.me/streetshop37</a></p>
+    <p style="margin-top:8px;">Вопросы и заказы: <a href="#" id="footContact">@streetshopman</a><br>Новости и акции: <a href="https://t.me/streetshop37" id="footChannel" target="_blank" rel="noopener" onclick="if(window.Telegram&&Telegram.WebApp&&Telegram.WebApp.openTelegramLink){Telegram.WebApp.openTelegramLink(this.href);return false;}">t.me/streetshop37</a></p>
   </footer>
 </div>
 
@@ -1628,7 +1628,7 @@
   </div>
   <div class="sheet-inner">
     <div class="pd-name" style="margin-top:4px;">Оформление заказа</div>
-    <div class="test-badge">Выберите самовывоз или доставку и удобное время — менеджер свяжется и подтвердит заказ.</div>
+    <div class="test-badge">Выберите район доставки и удобное время — менеджер свяжется и подтвердит заказ.</div>
 
     <div class="label" style="margin-top:18px;">Имя</div>
     <input type="text" id="coName" class="text-input" placeholder="Как к вам обращаться">
@@ -1636,20 +1636,11 @@
     <div class="label" style="margin-top:15px;">Телефон</div>
     <input type="tel" id="coPhone" class="text-input" placeholder="+7 900 000-00-00">
 
-    <div class="label" style="margin-top:18px;">Как получить заказ</div>
-    <div class="seg" id="coMode">
-      <button type="button" class="seg-btn active" data-mode="pickup">📍 Самовывоз<small>бесплатно</small></button>
-      <button type="button" class="seg-btn" data-mode="delivery">🚚 Доставка<small id="coFeeLabel">бесплатно</small></button>
-    </div>
-
-    <div class="co-box" id="coPickupBox">
-      <div class="label" style="margin-top:14px;">Пункт самовывоза</div>
-      <div class="sizes" id="coPoints" style="margin-bottom:6px;"></div>
-    </div>
-    <div class="co-box" id="coDeliveryBox" style="display:none;">
+    <div class="label" style="margin-top:18px;">Район доставки</div>
+    <div class="sizes" id="coZones" style="margin-bottom:6px;"></div>
+    <div class="co-box" id="coDeliveryBox">
       <div class="label" style="margin-top:14px;">Адрес доставки</div>
       <textarea id="coAddress" class="text-input" style="min-height:64px;" placeholder="Улица, дом, подъезд, этаж, квартира"></textarea>
-      <div id="coFreeHint" style="display:none;margin-top:8px;font-size:12.5px;font-weight:600;color:var(--accent-soft);"></div>
     </div>
 
     <div class="label" style="margin-top:15px;">Когда удобно</div>
@@ -1756,9 +1747,9 @@ const SWATCHES = [
 ];
 let DELIVERY_FEE = 0;
 let FREE_DELIVERY_FROM = 0; // бесплатная доставка от этой суммы товаров (после промокода); 0 — отключено
-function deliveryFeeFor(goods){ return (FREE_DELIVERY_FROM > 0 && goods >= FREE_DELIVERY_FROM) ? 0 : DELIVERY_FEE; }
-let PICKUP_POINTS = ['Самовывоз со склада'];
-let SHOP_CONTACT = 'streetshop37'; // Telegram-аккаунт администратора (без @); сервер может переопределить через SHOP_CONTACT
+function deliveryFeeFor(goods){ const z = DELIVERY_ZONES.find(z => z.name === coState.zone); return z ? z.fee : 0; }
+let DELIVERY_ZONES = [{name:'Заволжск',fee:0},{name:'Коротиха',fee:100},{name:'Заречный',fee:150}];
+let SHOP_CONTACT = 'streetshopman'; // Telegram-аккаунт администратора (без @); сервер может переопределить через SHOP_CONTACT
 const fmt = n => (Number.isInteger(n) ? n.toLocaleString('ru-RU')
   : n.toLocaleString('ru-RU', { minimumFractionDigits:2, maximumFractionDigits:2 })) + ' ₽';
 const BADGE_LABELS = { hit:'Хит', trend:'В тренде', sale:'Скидка', instock:'В наличии' };
@@ -2020,7 +2011,7 @@ function stockInfo(p){
   if (p.stock == null || p.stock === '') return null;       // учёт не ведётся
   const n = Number(p.stock);
   if (!Number.isFinite(n)) return null;
-  if (n <= 0)  return { n:0, tone:'out',  pill:'Нет в наличии', title:'Нет в наличии', side:'', pct:0, hint:'Уточните у менеджера, когда будет поступление' };
+  if (n <= 0)  return { n:0, tone:'out',  pill:'Нет в наличии', title:'Нет в наличии', side:'', pct:0, hint:'Уточните у менеджера @streetshopman, когда будет поступление' };
   if (n === 1) return { n, tone:'last', pill:'Остался 1 шт.', title:'Последний экземпляр', side:'1 шт.', pct:5 };
   if (n <= 3)  return { n, tone:'last', pill:`Последние ${n} шт.`, title:'Почти закончился', side:`${n} шт.`, pct:Math.round(n/20*100) };
   if (n <= 10) return { n, tone:'low',  pill:`Осталось ${n} шт.`, title:'Осталось немного', side:`${n} шт.`, pct:Math.round(n/20*100) };
@@ -2804,7 +2795,7 @@ document.getElementById('qSubmitBtn').onclick = submitQuestion;
 
 
 // --- Оформление: самовывоз / доставка / время ---
-var coState = { mode:'pickup', point:null, when:'asap' };
+var coState = { mode:'delivery', zone:null, when:'asap' };
 
 function pad2(n){ return String(n).padStart(2,'0'); }
 function todayStr(){ const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`; }
@@ -2813,7 +2804,7 @@ function checkoutTotal(){
   const subtotal = cartSubtotal();
   const discount = appliedPromo ? computePromoDiscount(appliedPromo, subtotal) : 0;
   const goods = subtotal - discount;
-  const fee = coState.mode === 'delivery' ? deliveryFeeFor(goods) : 0;
+  const fee = deliveryFeeFor(goods);
   const loy = loyaltyCalc(goods);
   const total = round2(goods - loy.spendRub + fee);
   const cashback = Number.isFinite(loyaltyBalance) ? cashbackPoints(total) : 0;   // баллы за сумму, оплаченную рублями
@@ -2823,19 +2814,8 @@ function checkoutTotal(){
 function updateCheckoutSummary(){
   const s = checkoutTotal();
   document.getElementById('coSumGoods').textContent = fmt(s.subtotal - s.discount);
-  const isDlv = coState.mode === 'delivery';
-  document.getElementById('coSumDlvRow').style.display = isDlv ? 'flex' : 'none';
+  document.getElementById('coSumDlvRow').style.display = 'flex';
   document.getElementById('coSumDlv').textContent = s.fee ? fmt(s.fee) : 'бесплатно';
-  const goodsSum = s.subtotal - s.discount;
-  document.getElementById('coFeeLabel').textContent = isDlv && !s.fee ? 'бесплатно' : (DELIVERY_FEE ? '+' + fmt(DELIVERY_FEE) : 'бесплатно');
-  const hint = document.getElementById('coFreeHint');
-  if (hint){
-    if (isDlv && FREE_DELIVERY_FROM > 0){
-      hint.style.display = '';
-      hint.textContent = s.fee ? '✓ Бесплатная доставка — заказ от ' + fmt(FREE_DELIVERY_FROM)
-                               : 'Добавьте товаров ещё на ' + fmt(FREE_DELIVERY_FROM - goodsSum) + ' — и доставка будет бесплатной';
-    } else hint.style.display = 'none';
-  }
   document.getElementById('coSumPtsRow').style.display = s.points ? 'flex' : 'none';
   document.getElementById('coSumPts').textContent = '−' + fmt(s.pointsRub);
   setTotalDisplay('coSumTotal', 'coOld', 'coNew', round2(s.subtotal - s.discount + s.fee), s.total, s.points > 0);
@@ -2844,27 +2824,23 @@ function updateCheckoutSummary(){
 }
 
 function renderCheckoutOpts(){
-  if (!coState.point || !PICKUP_POINTS.includes(coState.point)) coState.point = PICKUP_POINTS[0];
-  const box = document.getElementById('coPoints');
-  box.innerHTML = PICKUP_POINTS.map(p => `<button type="button" class="size-btn ${p===coState.point?'active':''}" data-point="${p}">${p}</button>`).join('');
-  box.querySelectorAll('.size-btn').forEach(b => b.onclick = () => { coState.point = b.dataset.point; renderCheckoutOpts(); });
-  document.getElementById('coPickupBox').style.display = coState.mode === 'pickup' ? '' : 'none';
-  document.getElementById('coDeliveryBox').style.display = coState.mode === 'delivery' ? '' : 'none';
+  if (!coState.zone || !DELIVERY_ZONES.some(z => z.name === coState.zone)) coState.zone = DELIVERY_ZONES[0].name;
+  const box = document.getElementById('coZones');
+  box.innerHTML = DELIVERY_ZONES.map(z => `<button type="button" class="size-btn ${z.name===coState.zone?'active':''}" data-zone="${z.name}">${z.name} — ${z.fee ? fmt(z.fee) : 'бесплатно'}</button>`).join('');
+  box.querySelectorAll('.size-btn').forEach(b => b.onclick = () => { coState.zone = b.dataset.zone; renderCheckoutOpts(); });
   document.getElementById('coTimeBox').style.display = coState.when === 'time' ? '' : 'none';
-  document.querySelectorAll('#coMode .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === coState.mode));
   document.querySelectorAll('#coWhen .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.when === coState.when));
   const dateEl = document.getElementById('coDate');
   dateEl.min = todayStr();
   if (!dateEl.value) dateEl.value = todayStr();
   updateCheckoutSummary();
 }
-document.querySelectorAll('#coMode .seg-btn').forEach(b => b.onclick = () => { coState.mode = b.dataset.mode; renderCheckoutOpts(); });
 document.querySelectorAll('#coWhen .seg-btn').forEach(b => b.onclick = () => { coState.when = b.dataset.when; renderCheckoutOpts(); });
 renderCheckoutOpts();
 
 function deliveryLine(d){
   if (!d) return '';
-  const place = d.mode === 'delivery' ? `🚚 Доставка: ${d.address||'—'}` : `📍 Самовывоз: ${d.point||'—'}`;
+  const place = d.mode === 'pickup' ? `📍 Самовывоз: ${d.point||'—'}` : `🚚 Доставка: ${d.zone ? d.zone+', ' : ''}${d.address||'—'}`;
   let when = '⚡ Как можно скорее';
   if (!d.asap && d.date){
     const [y,m,dd] = d.date.split('-');
@@ -2911,7 +2887,7 @@ async function submitOrder(){
     if (el) el.classList.add('err');
     if (tg) tg.HapticFeedback?.notificationOccurred('error');
   };
-  if (coState.mode === 'delivery' && addrEl.value.trim().length < 5){
+  if (addrEl.value.trim().length < 5){
     return fail('Укажите адрес доставки', addrEl);
   }
   if (coState.when === 'time'){
@@ -2931,9 +2907,9 @@ async function submitOrder(){
     items: cart.map(i => ({ id: i.id, name: i.name, size: i.size, qty: i.qty, price: i.price })),
     total: checkoutTotal().total,
     delivery: {
-      mode: coState.mode,
-      point: coState.mode === 'pickup' ? coState.point : null,
-      address: coState.mode === 'delivery' ? addrEl.value.trim() : null,
+      mode: 'delivery',
+      zone: coState.zone,
+      address: addrEl.value.trim(),
       asap: coState.when === 'asap',
       date: coState.when === 'time' ? dateEl.value : null,
       time: coState.when === 'time' ? timeEl.value : null,
@@ -2976,7 +2952,7 @@ async function submitOrder(){
     document.getElementById('coPhone').value = '';
     document.getElementById('coComment').value = '';
     addrEl.value = ''; timeEl.value = '';
-    coState.when = 'asap'; coState.mode = 'pickup'; renderCheckoutOpts();
+    coState.when = 'asap'; renderCheckoutOpts();
     openSheet('successSheet');
     showToast('Заказ отправлен на обработку', 'success');
     if (tg) tg.HapticFeedback?.notificationOccurred('success');
@@ -3054,7 +3030,7 @@ fetch('/api/config').then(r => r.ok ? r.json() : null).then(c => {
   if (c && c.contact){ SHOP_CONTACT = c.contact; footContact.textContent = '@' + SHOP_CONTACT; }
   if (c && Number.isFinite(c.delivery_fee)) DELIVERY_FEE = c.delivery_fee;
   if (c && Number.isFinite(c.free_delivery_from)) FREE_DELIVERY_FROM = c.free_delivery_from;
-  if (c && Array.isArray(c.pickup_points) && c.pickup_points.length) PICKUP_POINTS = c.pickup_points;
+  if (c && Array.isArray(c.delivery_zones) && c.delivery_zones.length) DELIVERY_ZONES = c.delivery_zones;
   if (c && Number.isFinite(c.max_points_percent)) LOYALTY.maxPercent = c.max_points_percent;
   if (c && Number.isFinite(c.cashback_percent)) LOYALTY.cashbackPercent = c.cashback_percent;
   if (c && Number.isFinite(c.point_value) && c.point_value > 0) LOYALTY.pointValue = c.point_value;

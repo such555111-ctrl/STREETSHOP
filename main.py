@@ -31,7 +31,7 @@ if not BOT_TOKEN:
 BASE_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
 
 # Telegram-аккаунт администратора (без @) — на него ведёт кнопка «Связаться с администратором».
-SHOP_CONTACT = (os.environ.get("SHOP_CONTACT") or "streetshop37").lstrip("@").strip()
+SHOP_CONTACT = (os.environ.get("SHOP_CONTACT") or "streetshopman").lstrip("@").strip()
 
 # Пароль для входа в админ-панель (/admin). Задаётся в переменных окружения.
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
@@ -71,9 +71,14 @@ def delivery_fee_for(goods_total):
     return DELIVERY_FEE
 
 
-PICKUP_POINTS = [
-    p.strip() for p in (os.environ.get("PICKUP_POINTS") or "Самовывоз со склада").split(",") if p.strip()
+# Зоны доставки (самовывоза нет)
+DELIVERY_ZONES = [
+    {"name": "Заволжск", "fee": 0},
+    {"name": "Коротиха", "fee": 100},
+    {"name": "Заречный", "fee": 150},
 ]
+PICKUP_POINTS = []   # самовывоз отключён
+CONTACT_TEXT = f"@{SHOP_CONTACT}"
 
 # Программа лояльности: 1 балл = 1 рубль
 def _env_float(name, default):
@@ -1033,7 +1038,7 @@ def on_order_moderation(call: types.CallbackQuery):
                 sp = int(order.get("points_spent") or 0)
                 bot.send_message(chat_id, f"❌ К сожалению, заказ SS-{oid} отклонён."
                                  + (f"\nСписанные баллы ({sp} б.) возвращены." if sp else "")
-                                 + "\nЕсли остались вопросы — напишите администратору.")
+                                 + f"\nЕсли остались вопросы — напишите менеджеру {CONTACT_TEXT}.")
         except Exception as e:
             log.warning("Не удалось уведомить покупателя о статусе заказа: %s", e)
 
@@ -2614,7 +2619,7 @@ def cmd_start(message: types.Message):
     if SHOP_CONTACT:
         keyboard.add(
             types.InlineKeyboardButton(
-                text="💬 Связаться с администратором",
+                text="💬 Связаться с менеджером",
                 url=f"https://t.me/{SHOP_CONTACT}"
             )
         )
@@ -2632,9 +2637,8 @@ def cmd_start(message: types.Message):
         "💜 *STREET SHOP*\n\n"
         "*Вейп шоп. На рынке с 2021 года.*\n"
         "Максимально доступные цены, регулярные акции и эксклюзивные предложения.\n"
-        + (f"🚚 Доставка — {DELIVERY_FEE} ₽" + (f", при покупке от {FREE_DELIVERY_FROM} ₽ — бесплатно" if FREE_DELIVERY_FROM > 0 else "")
-           if DELIVERY_FEE > 0 else "🚚 Быстрая доставка — бесплатно") + "\n"
-        "📍 Самовывоз со склада — бесплатно\n\n"
+        "🚚 Доставка: Заволжск — бесплатно, Коротиха — 100 ₽, Заречный — 150 ₽\n"
+        f"💬 Вопросы и заказы: {CONTACT_TEXT}\n\n"
         "Нажмите кнопку ниже, чтобы открыть каталог и оформить заказ.\n"
         "_18+_"
     )
@@ -2658,7 +2662,7 @@ def index():
 @app.route("/api/config", methods=["GET"])
 def public_config():
     return jsonify({"contact": SHOP_CONTACT, "delivery_fee": DELIVERY_FEE,
-                    "free_delivery_from": FREE_DELIVERY_FROM, "pickup_points": PICKUP_POINTS,
+                    "free_delivery_from": 0, "delivery_zones": DELIVERY_ZONES,
                     "cashback_percent": CASHBACK_PERCENT, "max_points_percent": MAX_POINTS_PERCENT,
                     "point_value": POINT_VALUE})
 
@@ -2718,24 +2722,18 @@ def products():
 
 
 def parse_delivery(raw):
-    """Проверяет блок доставки из заказа и возвращает (delivery, error)."""
+    """Проверяет блок доставки из заказа и возвращает (delivery, error). Только доставка по зонам."""
     raw = raw if isinstance(raw, dict) else {}
-    mode = raw.get("mode")
-    if mode not in ("pickup", "delivery"):
-        return None, "Выберите самовывоз или доставку"
+    zone_name = (raw.get("zone") or "").strip()
+    zone = next((z for z in DELIVERY_ZONES if z["name"] == zone_name), None)
+    if not zone:
+        return None, "Выберите район доставки"
 
-    d = {"mode": mode, "point": None, "address": None, "asap": True, "date": None, "time": None, "fee": 0}
-    if mode == "pickup":
-        point = (raw.get("point") or "").strip()
-        if point not in PICKUP_POINTS:
-            return None, "Выберите пункт самовывоза"
-        d["point"] = point
-    else:
-        address = (raw.get("address") or "").strip()
-        if len(address) < 5:
-            return None, "Укажите адрес доставки"
-        d["address"] = address[:300]
-        d["fee"] = DELIVERY_FEE
+    address = (raw.get("address") or "").strip()
+    if len(address) < 5:
+        return None, "Укажите адрес доставки"
+    d = {"mode": "delivery", "zone": zone["name"], "point": None, "address": address[:300],
+         "asap": True, "date": None, "time": None, "fee": zone["fee"]}
 
     if not raw.get("asap", True):
         date_s = (raw.get("date") or "").strip()
@@ -2756,7 +2754,8 @@ def delivery_text(d):
         return ""
     if d.get("mode") == "delivery":
         fee_txt = fmt_price(d["fee"]) if d.get("fee") else "бесплатно"
-        line = f"🚚 Доставка ({fee_txt}): {d.get('address') or '—'}"
+        zone = f"{d['zone']}, " if d.get("zone") else ""
+        line = f"🚚 Доставка ({fee_txt}): {zone}{d.get('address') or '—'}"
     else:
         line = f"📍 Самовывоз: {d.get('point') or '—'}"
     if d.get("asap", True):
@@ -2817,8 +2816,6 @@ def create_order():
 
     # --- баллы: проверяем до любых списаний ---
     goods_total = subtotal - discount                       # сумма корзины с учётом промокода
-    if delivery["mode"] == "delivery":
-        delivery["fee"] = delivery_fee_for(goods_total)     # бесплатно от FREE_DELIVERY_FROM
     points_to_spend = parse_points(data.get("points_to_spend"))
     if points_to_spend:
         if not customer_chat_id:
@@ -3090,7 +3087,7 @@ def create_question():
                 "✅ Ваш вопрос отправлен администратору.\n\n"
                 f"Товар: {product_name}\n"
                 f"Вопрос: {question}\n\n"
-                "Мы ответим вам в этом чате."
+                f"Мы ответим вам в этом чате. Срочный вопрос — пишите менеджеру {CONTACT_TEXT}."
             )
         except Exception as e:
             log.warning("Не удалось отправить подтверждение по вопросу: %s", e)

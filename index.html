@@ -1294,9 +1294,9 @@
     <p class="hero-sub">Доступные цены, регулярные акции и администратор, который быстро отвечает.</p>
     <div class="perks">
       <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>На рынке с 2021 года</span>
-      <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>Максимально доступные цены</span>
-      <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>Акции и эксклюзивные предложения</span>
-      <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>Быстрая бесплатная доставка</span>
+      <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>Большой и доступный ассортимент</span>
+      <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>Отзывчивая администрация</span>
+      <span class="perk"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 6"/></svg>Быстрая и бесплатная доставка</span>
     </div>
     <button class="hero-cta" id="contactBtn">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4 3 11l6 2.5L11.5 20 14 15l5 3.5L21 4Z"/></svg>
@@ -1956,7 +1956,7 @@ function showToast(text, type){
 
 function renderTicker(){
   const t = document.getElementById('ticker');
-  const items = ['STREET SHOP','Вейп шоп','На рынке с 2021 года','Бесплатная доставка','Доступные цены','Акции и эксклюзивы'];
+  const items = ['Street Shop','Доступные цены','Большой ассортимент','Отзывчивая администрация','Скидки и акции','Специальные предложения','Бонусы','Бесплатная доставка'];
   const row = (items.map(x => `<span>${x}</span><b>✦</b>`).join('')).repeat(2);
   t.innerHTML = `<div class="ticker-half">${row}</div><div class="ticker-half">${row}</div>`;
 }

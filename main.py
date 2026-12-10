@@ -7,14 +7,16 @@ import functools
 import re
 import io
 import math
-from datetime import datetime, timezone
+import time
+import secrets
+from datetime import datetime, timezone, timedelta
 
 from flask import Flask, request, send_from_directory, abort, jsonify, Response
 import telebot
 from telebot import types
 
 from sqlalchemy import (create_engine, Column, Integer, BigInteger, String, Text,
-                        Boolean, DateTime, CheckConstraint, LargeBinary, Float, JSON, func)
+                        Boolean, DateTime, CheckConstraint, LargeBinary, Float, JSON, func, UniqueConstraint)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, scoped_session
@@ -218,6 +220,30 @@ class LoyaltyLog(Base):
     note          = Column(String(255))
     created_at    = Column(DateTime(timezone=True), nullable=False,
                            default=lambda: datetime.now(timezone.utc))
+
+
+
+class Raffle(_DocMixin, Base):
+    """Розыгрыш: настройки, призы, победители (JSON-документ, как заказы и промокоды)."""
+    __tablename__ = "raffles"
+
+
+class RaffleTicket(Base):
+    """Билет розыгрыша. Номера сквозные в рамках розыгрыша (1, 2, 3…) и не переиспользуются."""
+    __tablename__ = "raffle_tickets"
+    __table_args__ = (UniqueConstraint("raffle_id", "number", name="uq_raffle_ticket_number"),)
+    id          = Column(Integer, primary_key=True)
+    raffle_id   = Column(Integer, nullable=False, index=True)
+    number      = Column(Integer, nullable=False)
+    telegram_id = Column(BigInteger, index=True)            # может быть пустым у ручных билетов
+    order_id    = Column(Integer, index=True)               # заказ, за который выдан билет
+    source      = Column(String(12), nullable=False, default="order")    # order | manual
+    status      = Column(String(8), nullable=False, default="active")    # active | void
+    note        = Column(String(255))
+    name        = Column(String(120))
+    username    = Column(String(64))
+    created_at  = Column(DateTime(timezone=True), nullable=False,
+                         default=lambda: datetime.now(timezone.utc))
 
 
 # Отдельная фабрика сессий для данных магазина (не мешает сессиям отзывов).
@@ -962,6 +988,10 @@ def apply_order_status(o, target):
             loyalty_revert(tg, spend, 0, 0, f"Возврат баллов, заказ SS-{o.get('id')}")
             o["loyalty_applied"] = False
     o["status"] = target
+    try:
+        raffle_sync_order(o)            # билеты розыгрыша: выдать при «принят», аннулировать при отмене
+    except Exception:
+        log.exception("Не удалось обновить билеты розыгрыша по заказу %s", o.get("id"))
     return None
 
 
@@ -2611,10 +2641,22 @@ def cmd_start(message: types.Message):
     keyboard = types.InlineKeyboardMarkup()
     keyboard.add(
         types.InlineKeyboardButton(
-            text="🚀 Открыть STREET SHOP",
+            text="🎄 Открыть STREET SHOP",
             web_app=types.WebAppInfo(url=BASE_URL + "/")
         )
     )
+
+    try:
+        _rf = raffle_featured(load_raffles())
+    except Exception:
+        _rf = None
+    if _rf and _rf.get("status") == "active":
+        keyboard.add(
+            types.InlineKeyboardButton(
+                text="🎁 Розыгрыш — выиграй приз!",
+                web_app=types.WebAppInfo(url=BASE_URL + "/")
+            )
+        )
 
     if SHOP_CONTACT:
         keyboard.add(
@@ -2634,7 +2676,8 @@ def cmd_start(message: types.Message):
         )
 
     caption = (
-        "💜 *STREET SHOP*\n\n"
+        "🎄 *STREET SHOP* ❄️\n\n"
+        "🎅 *С наступающим Новым годом!* Тёплых и ярких праздников ✨\n\n"
         "*Вейп шоп. На рынке с 2021 года.*\n"
         "Максимально доступные цены, регулярные акции и эксклюзивные предложения.\n"
         "🚚 Доставка: Заволжск — бесплатно, Коротиха — 100 ₽, Заречный — 150 ₽\n"
@@ -2960,7 +3003,8 @@ def create_order():
             log.warning("Не удалось уведомить администратора %s: %s", admin_id, e)
 
     return jsonify({"ok": True, "order_id": new_id, "total": total, "points_spent": points_to_spend,
-                    "points_discount": points_discount, "cashback": cashback, "points_balance": new_balance}), 201
+                    "points_discount": points_discount, "cashback": cashback, "points_balance": new_balance,
+                    "raffle": _raffle_preview_safe(goods_total - points_discount)}), 201
 
 
 @app.route("/api/promo/check", methods=["POST"])
@@ -3584,6 +3628,843 @@ def admin_message_question(qid):
     return jsonify(q)
 
 
+# =====================================================================
+#  РОЗЫГРЫШ: билеты за покупки, управление из админки, случайный выбор победителей
+# =====================================================================
+# Как это работает:
+#   • в админке создаётся розыгрыш: призы, сумма заказа для билета, даты начала и конца;
+#   • когда администратор ПРИНИМАЕТ заказ, покупателю автоматически выдаются билеты
+#     (отменили/отклонили заказ — билеты аннулируются, вернули в «принят» — оживают);
+#   • в день розыгрыша победители выбираются случайно (secrets.SystemRandom — криптографический ГСЧ),
+#     победители и участники получают уведомления в Telegram.
+
+RAFFLE_MODES = {"per_order", "per_step"}
+RAFFLE_MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+RAFFLE_RESULTS_VISIBLE_DAYS = 14          # сколько дней итоги висят в магазине после розыгрыша
+SHOP_TZ = timezone(timedelta(hours=int(_env_float("SHOP_TZ_OFFSET", 3))))   # по умолчанию МСК (UTC+3)
+_SYS_RANDOM = secrets.SystemRandom()
+
+
+def _now_utc():
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso(s):
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc)
+
+
+def _fmt_dt(iso):
+    d = _parse_iso(iso)
+    if not d:
+        return "—"
+    s = d.astimezone(SHOP_TZ).strftime("%d.%m.%Y в %H:%M")
+    return s + " (МСК)" if SHOP_TZ.utcoffset(None) == timedelta(hours=3) else s
+
+
+def load_raffles():
+    return _load_docs(Raffle)
+
+
+def save_raffles(items):
+    _save_docs(Raffle, items)
+
+
+def _find_raffle(raffles, rid):
+    return next((r for r in raffles if r.get("id") == rid), None)
+
+
+def raffle_phase(r, now=None):
+    """draft | upcoming | running | ended (срок вышел, победители ещё не выбраны) | finished | cancelled"""
+    st = r.get("status")
+    if st != "active":
+        return st
+    now = now or _now_utc()
+    start, end = _parse_iso(r.get("start_at")), _parse_iso(r.get("end_at"))
+    if start and now < start:
+        return "upcoming"
+    if end and now >= end:
+        return "ended"
+    return "running"
+
+
+# ---------- билеты --------------------------------------------------
+
+def _ticket_dict(t):
+    return {
+        "id": t.id, "raffle_id": t.raffle_id, "number": t.number, "telegram_id": t.telegram_id,
+        "order_id": t.order_id, "source": t.source, "status": t.status, "note": t.note or "",
+        "name": t.name or "", "username": t.username or "",
+        "created_at": t.created_at.isoformat() if t.created_at else None,
+    }
+
+
+def _pkey(t):
+    """Ключ участника: Telegram ID, а для билетов без Telegram — имя (ручные билеты за покупки «вживую»)."""
+    tg = t["telegram_id"] if isinstance(t, dict) else t.telegram_id
+    if tg:
+        return f"tg:{tg}"
+    nm = (t["name"] if isinstance(t, dict) else t.name) or ""
+    return "n:" + nm.strip().lower()
+
+
+def _next_ticket_number(db, rid):
+    return int(db.query(func.max(RaffleTicket.number)).filter(RaffleTicket.raffle_id == rid).scalar() or 0) + 1
+
+
+def raffle_base_amount(o):
+    """Сумма, от которой считаются билеты: товары с учётом промокода, минус оплата баллами (без доставки)."""
+    try:
+        goods = o.get("goods_total")
+        if goods is None:
+            goods = (o.get("subtotal") or 0) - (o.get("discount") or 0)
+        base = float(goods) - float(o.get("points_discount") or 0)
+    except (TypeError, ValueError):
+        base = 0.0
+    return max(0.0, round(base, 2))
+
+
+def raffle_tickets_for(r, base):
+    """Сколько билетов положено за заказ на сумму base."""
+    if base <= 0:
+        return 0
+    mn = max(0, int(r.get("min_amount") or 0))
+    if base + 1e-9 < mn:
+        return 0
+    if r.get("mode") == "per_step" and mn > 0:
+        n = int(base // mn + 1e-9)
+        cap = int(r.get("max_tickets_per_order") or 0)
+        if cap > 0:
+            n = min(n, cap)
+        return max(n, 0)
+    return 1
+
+
+def _order_in_window(r, o):
+    created = _parse_iso(o.get("created_at"))
+    if created is None:
+        return True
+    start, end = _parse_iso(r.get("start_at")), _parse_iso(r.get("end_at"))
+    return (not start or created >= start) and (not end or created <= end)
+
+
+def _sync_order_for_raffle(db, r, o):
+    """Приводит билеты заказа в соответствие со статусом заказа. Возвращает номера НОВЫХ/восстановленных билетов."""
+    oid, tg = o.get("id"), o.get("customer_chat_id")
+    accepted = o.get("status") in ACCEPTED_STATUSES
+    want = raffle_tickets_for(r, raffle_base_amount(o)) if (accepted and _order_in_window(r, o)) else 0
+    rows = (db.query(RaffleTicket)
+            .filter(RaffleTicket.raffle_id == r["id"], RaffleTicket.order_id == oid, RaffleTicket.source == "order")
+            .order_by(RaffleTicket.number).all())
+    active = [x for x in rows if x.status == "active"]
+    new_numbers = []
+    if len(active) < want:
+        for x in [x for x in rows if x.status != "active"]:       # заказ вернули в «принят» — оживляем прежние билеты
+            if len(active) >= want:
+                break
+            x.status = "active"
+            x.note = f"Заказ SS-{oid}"
+            active.append(x)
+            new_numbers.append(x.number)
+        while len(active) < want:
+            t = RaffleTicket(raffle_id=r["id"], number=_next_ticket_number(db, r["id"]), telegram_id=tg,
+                             order_id=oid, source="order", status="active", note=f"Заказ SS-{oid}",
+                             name=(o.get("name") or "")[:120], username=(o.get("customer_username") or "")[:64])
+            db.add(t)
+            db.flush()
+            active.append(t)
+            new_numbers.append(t.number)
+    elif len(active) > want:
+        for x in sorted(active, key=lambda z: -z.number)[: len(active) - want]:
+            x.status = "void"
+            x.note = f"Заказ SS-{oid} · аннулирован"
+    return sorted(new_numbers)
+
+
+def _tg_send(chat_id, text, markup=None):
+    try:
+        bot.send_message(chat_id, text, reply_markup=markup)
+    except Exception as e:
+        log.warning("Розыгрыш: не удалось отправить сообщение %s: %s", chat_id, e)
+
+
+def _bg(fn, *args):
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def _broadcast(pairs):
+    for chat_id, text in pairs:
+        _tg_send(chat_id, text)
+        time.sleep(0.06)            # не упираемся в лимиты Telegram (≈30 сообщений/сек)
+
+
+def _open_app_markup(label="🎁 Открыть розыгрыш"):
+    if not BASE_URL:
+        return None
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton(label, web_app=types.WebAppInfo(url=BASE_URL + "/")))
+    return kb
+
+
+def _plural(n, one, few, many):
+    a, b = abs(n) % 100, abs(n) % 10
+    if 10 < a < 20:
+        return many
+    if b == 1:
+        return one
+    if 2 <= b <= 4:
+        return few
+    return many
+
+
+def _notify_tickets(r, tg_id, numbers):
+    if not tg_id or not numbers:
+        return
+    n = len(numbers)
+    nums = ", ".join(f"№{x}" for x in numbers)
+    text = (f"🎟 Вам начислено {n} {_plural(n, 'билет', 'билета', 'билетов')} в розыгрыше «{r.get('title')}»!\n"
+            f"Номера: {nums}\n\n"
+            f"Итоги — {_fmt_dt(r.get('end_at'))}. Все ваши билеты — в магазине, раздел «Розыгрыш». Удачи! 🍀")
+    _bg(_tg_send, tg_id, text, _open_app_markup())
+
+
+def raffle_sync_order(o):
+    """Вызывается при каждой смене статуса заказа (под DATA_LOCK): выдаёт или аннулирует билеты."""
+    if not o.get("id"):
+        return
+    raffles = [r for r in load_raffles() if r.get("status") == "active"]
+    if not raffles:
+        return
+    notices = []
+    with DocSession() as db:
+        try:
+            for r in raffles:
+                nums = _sync_order_for_raffle(db, r, o)
+                if nums:
+                    notices.append((r, nums))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    for r, nums in notices:
+        _notify_tickets(r, o.get("customer_chat_id"), nums)
+
+
+def raffle_preview(base):
+    """Сколько билетов получит заказ на сумму base в текущем розыгрыше (для экрана «Заказ оформлен»)."""
+    live = [r for r in load_raffles() if raffle_phase(r) in ("running", "upcoming")]
+    if not live:
+        return None
+    r = sorted(live, key=lambda x: x.get("end_at") or "")[0]
+    return {"id": r["id"], "title": r.get("title"), "tickets": raffle_tickets_for(r, base)}
+
+
+def _raffle_preview_safe(base):
+    try:
+        return raffle_preview(base)
+    except Exception:
+        log.exception("raffle_preview")
+        return None
+
+
+def raffle_stats(rid):
+    with DocSession() as db:
+        rows = db.query(RaffleTicket).filter(RaffleTicket.raffle_id == rid).all()
+    active = [t for t in rows if t.status == "active"]
+    return {"tickets": len(active), "void": len(rows) - len(active),
+            "participants": len({_pkey(t) for t in active})}
+
+
+def _mask_name(name, username=""):
+    name = (name or "").strip()
+    if name:
+        parts = name.split()
+        return parts[0] + (f" {parts[1][0].upper()}." if len(parts) > 1 and parts[1] else "")
+    if username:
+        u = username.lstrip("@")
+        return "@" + u[:2] + "•••"
+    return "Участник"
+
+
+def _prize_line(p):
+    s = p.get("title") or ""
+    if p.get("sum"):
+        s += f" — {fmt_price(p['sum'])}"
+    return s
+
+
+def raffle_public(r, tg_id=None):
+    st = raffle_stats(r["id"])
+    out = {
+        "id": r["id"], "title": r.get("title"), "description": r.get("description") or "",
+        "phase": raffle_phase(r), "min_amount": int(r.get("min_amount") or 0), "mode": r.get("mode"),
+        "max_tickets_per_order": int(r.get("max_tickets_per_order") or 0),
+        "start_at": r.get("start_at"), "end_at": r.get("end_at"), "drawn_at": r.get("drawn_at"),
+        "prizes": r.get("prizes") or [], "tickets_total": st["tickets"], "participants": st["participants"],
+        "my_tickets": [], "winners": [],
+    }
+    if tg_id:
+        with DocSession() as db:
+            rows = (db.query(RaffleTicket).filter(RaffleTicket.raffle_id == r["id"], RaffleTicket.telegram_id == tg_id,
+                                                  RaffleTicket.status == "active").order_by(RaffleTicket.number).all())
+        out["my_tickets"] = [{"number": t.number, "order_id": t.order_id, "source": t.source} for t in rows]
+    if r.get("status") == "finished":
+        for w in r.get("winners") or []:
+            out["winners"].append({
+                "place": w.get("place"), "prize": w.get("prize"), "sum": w.get("sum"),
+                "ticket_number": w.get("ticket_number"), "name": _mask_name(w.get("name"), w.get("username")),
+                "me": bool(tg_id and w.get("telegram_id") == tg_id),
+            })
+    return out
+
+
+def raffle_featured(raffles):
+    live = [r for r in raffles if r.get("status") == "active"]
+    if live:
+        return sorted(live, key=lambda x: x.get("end_at") or "")[0]
+    limit = _now_utc() - timedelta(days=RAFFLE_RESULTS_VISIBLE_DAYS)
+    fin = [r for r in raffles if r.get("status") == "finished" and (_parse_iso(r.get("drawn_at")) or limit) >= limit]
+    if fin:
+        return sorted(fin, key=lambda x: x.get("drawn_at") or "")[-1]
+    return None
+
+
+# ---------- розыгрыш победителей --------------------------------------
+
+def _winner_entry(prize, t, order, drawn_at):
+    return {
+        "place": prize["place"], "prize": prize.get("title"), "sum": prize.get("sum"),
+        "ticket_id": t["id"] if t else None, "ticket_number": t["number"] if t else None,
+        "telegram_id": t["telegram_id"] if t else None,
+        "name": (t["name"] if t else "") or (order or {}).get("name") or "",
+        "username": (t["username"] if t else "") or (order or {}).get("customer_username") or "",
+        "phone": (order or {}).get("phone") or "", "order_id": t["order_id"] if t else None,
+        "delivered": False, "drawn_at": drawn_at, "history": [],
+    }
+
+
+def _orders_by_id():
+    return {o.get("id"): o for o in load_orders()}
+
+
+def _active_tickets(rid):
+    with DocSession() as db:
+        rows = (db.query(RaffleTicket).filter(RaffleTicket.raffle_id == rid, RaffleTicket.status == "active")
+                .order_by(RaffleTicket.number).all())
+        return [_ticket_dict(t) for t in rows]
+
+
+def _winner_text(r, w):
+    medal = RAFFLE_MEDALS.get(w.get("place"), "🏆")
+    return (f"🎉 Поздравляем! Вы выиграли в розыгрыше «{r.get('title')}»!\n\n"
+            f"{medal} {w.get('place')} место — {_prize_line(w)}\n"
+            f"Ваш выигрышный билет: №{w.get('ticket_number')}\n\n"
+            f"Менеджер свяжется с вами в этом чате. Если не дождётесь — напишите {CONTACT_TEXT}.")
+
+
+def _admin_winner_text(r, winners, title_prefix="🎁 Розыгрыш завершён"):
+    lines = [f"{title_prefix}: «{r.get('title')}»", ""]
+    for w in winners:
+        medal = RAFFLE_MEDALS.get(w.get("place"), "🏆")
+        if w.get("ticket_number") is None:
+            lines.append(f"{medal} {w.get('place')} место — {_prize_line(w)}: победитель не выбран (мало участников)")
+            continue
+        who = w.get("name") or "—"
+        if w.get("username"):
+            who += f" (@{w['username']})"
+        extra = f", тел. {w['phone']}" if w.get("phone") else ""
+        lines.append(f"{medal} {w.get('place')} место — {_prize_line(w)}\n    билет №{w['ticket_number']} · {who}{extra}")
+    return "\n".join(lines)
+
+
+def _notify_draw_done(r, winners, tickets_pool):
+    for w in winners:
+        if w.get("telegram_id") and w.get("ticket_number") is not None:
+            _bg(_tg_send, w["telegram_id"], _winner_text(r, w))
+    admin_text = _admin_winner_text(r, winners)
+    for admin_id in ADMIN_CHAT_IDS:
+        _bg(_tg_send, admin_id, admin_text)
+    if r.get("notify_participants", True):
+        won = {w["telegram_id"] for w in winners if w.get("telegram_id")}
+        listing = "\n".join(
+            f"{RAFFLE_MEDALS.get(w['place'], '🏆')} билет №{w['ticket_number']} — {_mask_name(w.get('name'), w.get('username'))}"
+            for w in winners if w.get("ticket_number") is not None)
+        text = (f"🎁 Розыгрыш «{r.get('title')}» завершён!\n\nПобедители:\n{listing}\n\n"
+                f"Спасибо, что участвовали! Следите за новыми розыгрышами в магазине 🎄")
+        targets = {t["telegram_id"] for t in tickets_pool if t.get("telegram_id")} - won
+        _bg(_broadcast, [(cid, text) for cid in targets])
+
+
+@locked
+def raffle_draw(rid, auto=False):
+    raffles = load_raffles()
+    r = _find_raffle(raffles, rid)
+    if not r:
+        raise LookupError("Розыгрыш не найден")
+    if r.get("status") != "active":
+        raise ValueError("Розыгрыш не запущен или уже завершён")
+    pool = _active_tickets(rid)
+    if not pool:
+        raise ValueError("Пока нет ни одного билета — разыгрывать нечего")
+    orders = _orders_by_id()
+    drawn_at = _now_utc().isoformat()
+    prizes = sorted(r.get("prizes") or [], key=lambda p: p.get("place", 0))
+    remaining = list(pool)
+    winners = []
+    for prize in prizes:
+        if not remaining:
+            winners.append(_winner_entry(prize, None, None, drawn_at))
+            continue
+        t = _SYS_RANDOM.choice(remaining)
+        winners.append(_winner_entry(prize, t, orders.get(t["order_id"]), drawn_at))
+        if r.get("one_prize_per_user", True):
+            key = _pkey(t)
+            remaining = [x for x in remaining if _pkey(x) != key]
+        else:
+            remaining = [x for x in remaining if x["id"] != t["id"]]
+    r["winners"] = winners
+    r["status"] = "finished"
+    r["drawn_at"] = drawn_at
+    r["draw_info"] = {"tickets": len(pool), "participants": len({_pkey(t) for t in pool}),
+                      "random": "secrets.SystemRandom (os.urandom)", "auto": bool(auto)}
+    save_raffles(raffles)
+    _notify_draw_done(r, winners, pool)
+    return r
+
+
+@locked
+def raffle_reroll(rid, place, reason=""):
+    raffles = load_raffles()
+    r = _find_raffle(raffles, rid)
+    if not r:
+        raise LookupError("Розыгрыш не найден")
+    if r.get("status") != "finished":
+        raise ValueError("Переигрывать можно только завершённый розыгрыш")
+    w = next((x for x in r.get("winners") or [] if x.get("place") == place), None)
+    if not w:
+        raise LookupError("Такого призового места нет")
+    others = [x for x in r["winners"] if x is not w and x.get("ticket_number") is not None]
+    excluded_users = {_pkey({"telegram_id": w.get("telegram_id"), "name": w.get("name")})} if w.get("ticket_number") is not None else set()
+    excluded_tickets = {x.get("ticket_id") for x in others}
+    if r.get("one_prize_per_user", True):
+        excluded_users |= {_pkey({"telegram_id": x.get("telegram_id"), "name": x.get("name")}) for x in others}
+    pool = [t for t in _active_tickets(rid) if t["id"] not in excluded_tickets and _pkey(t) not in excluded_users]
+    if not pool:
+        raise ValueError("Больше нет подходящих билетов")
+    t = _SYS_RANDOM.choice(pool)
+    order = _orders_by_id().get(t["order_id"])
+    if w.get("ticket_number") is not None:
+        w.setdefault("history", []).append({
+            "ticket_number": w.get("ticket_number"), "name": w.get("name"), "username": w.get("username"),
+            "replaced_at": _now_utc().isoformat(), "reason": (reason or "").strip()[:200]})
+    prize = {"place": place, "title": w.get("prize"), "sum": w.get("sum")}
+    new = _winner_entry(prize, t, order, _now_utc().isoformat())
+    new["history"] = w.get("history", [])
+    w.clear()
+    w.update(new)
+    save_raffles(raffles)
+    if w.get("telegram_id"):
+        _bg(_tg_send, w["telegram_id"], _winner_text(r, w))
+    for admin_id in ADMIN_CHAT_IDS:
+        _bg(_tg_send, admin_id, _admin_winner_text(r, [w], "🔁 Новый победитель"))
+    return r
+
+
+@locked
+def raffle_tick():
+    """Автоматический розыгрыш по таймеру (для розыгрышей с включённым «Провести автоматически»)."""
+    for r in load_raffles():
+        if r.get("status") == "active" and r.get("auto_draw") and raffle_phase(r) == "ended":
+            try:
+                raffle_draw(r["id"], auto=True)
+                log.info("Розыгрыш %s проведён автоматически", r["id"])
+            except Exception as e:
+                log.warning("Автоматический розыгрыш %s не удался: %s", r.get("id"), e)
+
+
+def _raffle_loop():
+    while True:
+        time.sleep(30)
+        try:
+            raffle_tick()
+        except Exception:
+            log.exception("Ошибка фонового розыгрыша")
+
+
+# ---------- валидация из админки -----------------------------------------
+
+def _to_int(raw, field, lo, hi, default=0):
+    if raw in (None, ""):
+        return default
+    try:
+        v = int(float(raw))
+    except (TypeError, ValueError):
+        abort(400, description=f"Некорректное значение поля «{field}»")
+    if v < lo or v > hi:
+        abort(400, description=f"Поле «{field}» должно быть от {lo} до {hi}")
+    return v
+
+
+def sanitize_raffle(data, existing=None):
+    title = (data.get("title") or "").strip()
+    if not title:
+        abort(400, description="Укажите название розыгрыша")
+    if len(title) > 80:
+        abort(400, description="Название — не длиннее 80 символов")
+    description = (data.get("description") or "").strip()[:1500]
+    mode = data.get("mode") or "per_order"
+    if mode not in RAFFLE_MODES:
+        abort(400, description="Некорректный режим выдачи билетов")
+    min_amount = _to_int(data.get("min_amount"), "Сумма заказа для билета", 0, 10_000_000)
+    if mode == "per_step" and min_amount <= 0:
+        abort(400, description="Для режима «за каждые N ₽» укажите сумму больше нуля")
+    cap = _to_int(data.get("max_tickets_per_order"), "Максимум билетов за заказ", 0, 1000)
+
+    start = _parse_iso(data.get("start_at")) if data.get("start_at") else None
+    end = _parse_iso(data.get("end_at"))
+    if data.get("start_at") and not start:
+        abort(400, description="Некорректная дата начала")
+    if not end:
+        abort(400, description="Укажите дату и время окончания розыгрыша")
+    if start and end <= start:
+        abort(400, description="Окончание должно быть позже начала")
+
+    prizes_raw = data.get("prizes")
+    if not isinstance(prizes_raw, list) or not prizes_raw:
+        abort(400, description="Добавьте хотя бы один приз")
+    if len(prizes_raw) > 10:
+        abort(400, description="Не больше 10 призов")
+    prizes = []
+    for i, p in enumerate(prizes_raw, 1):
+        ptitle = ((p or {}).get("title") or "").strip()
+        if not ptitle:
+            abort(400, description=f"Назовите приз №{i}")
+        psum = _to_int((p or {}).get("sum"), f"Сумма приза №{i}", 0, 100_000_000, default=0)
+        prizes.append({"place": i, "title": ptitle[:100], "sum": psum or None,
+                       "description": ((p or {}).get("description") or "").strip()[:200]})
+
+    return {
+        "title": title, "description": description, "mode": mode, "min_amount": min_amount,
+        "max_tickets_per_order": cap if mode == "per_step" else 0,
+        "start_at": start.isoformat() if start else None, "end_at": end.isoformat(),
+        "prizes": prizes,
+        "auto_draw": bool(data.get("auto_draw", False)),
+        "notify_participants": bool(data.get("notify_participants", True)),
+        "one_prize_per_user": bool(data.get("one_prize_per_user", True)),
+    }
+
+
+def _admin_raffle_view(r):
+    out = dict(r)
+    out["phase"] = raffle_phase(r)
+    out["stats"] = raffle_stats(r["id"])
+    return out
+
+
+def _raffle_or_404(rid):
+    r = _find_raffle(load_raffles(), rid)
+    if not r:
+        abort(404, description="Розыгрыш не найден")
+    return r
+
+
+def _fail(e):
+    abort(400, description=str(e)) if isinstance(e, ValueError) else abort(404, description=str(e))
+
+
+# ---------- публичный API -------------------------------------------------
+
+@app.route("/api/raffle", methods=["GET"])
+def public_raffle():
+    """Текущий (или недавно завершённый) розыгрыш + билеты покупателя."""
+    try:
+        raffle_tick()
+    except Exception:
+        log.exception("raffle_tick")
+    tg_id = None
+    try:
+        tg_id = int(request.args.get("telegram_id", "")) or None
+    except (TypeError, ValueError):
+        tg_id = None
+    r = raffle_featured(load_raffles())
+    return jsonify({"raffle": raffle_public(r, tg_id) if r else None, "server_time": _now_utc().isoformat()})
+
+
+# ---------- админский API -------------------------------------------------
+
+@app.route("/api/admin/raffles", methods=["GET"])
+def admin_get_raffles():
+    require_admin()
+    raffles = load_raffles()
+    raffles.sort(key=lambda r: r.get("id", 0), reverse=True)
+    return jsonify({"raffles": [_admin_raffle_view(r) for r in raffles], "server_time": _now_utc().isoformat()})
+
+
+@app.route("/api/admin/raffles", methods=["POST"])
+@locked
+def admin_create_raffle():
+    require_admin()
+    data = request.get_json(force=True, silent=True) or {}
+    fields = sanitize_raffle(data)
+    raffles = load_raffles()
+    rid = max([r.get("id", 0) for r in raffles], default=0) + 1
+    r = {"id": rid, "status": "draft", "created_at": _now_utc().isoformat(), "winners": [], "drawn_at": None, **fields}
+    raffles.append(r)
+    save_raffles(raffles)
+    return jsonify(_admin_raffle_view(r)), 201
+
+
+@app.route("/api/admin/raffles/<int:rid>", methods=["PUT"])
+@locked
+def admin_update_raffle(rid):
+    require_admin()
+    data = request.get_json(force=True, silent=True) or {}
+    raffles = load_raffles()
+    r = _find_raffle(raffles, rid)
+    if not r:
+        abort(404, description="Розыгрыш не найден")
+    if r.get("status") in ("finished", "cancelled"):
+        # после розыгрыша правила не трогаем — меняем только оформление
+        title = (data.get("title") or "").strip()
+        if not title:
+            abort(400, description="Укажите название розыгрыша")
+        r["title"] = title[:80]
+        r["description"] = (data.get("description") or "").strip()[:1500]
+    else:
+        r.update(sanitize_raffle(data))
+    save_raffles(raffles)
+    return jsonify(_admin_raffle_view(r))
+
+
+@app.route("/api/admin/raffles/<int:rid>", methods=["DELETE"])
+@locked
+def admin_delete_raffle(rid):
+    require_admin()
+    raffles = load_raffles()
+    if not _find_raffle(raffles, rid):
+        abort(404, description="Розыгрыш не найден")
+    save_raffles([r for r in raffles if r.get("id") != rid])
+    with DocSession() as db:
+        try:
+            db.query(RaffleTicket).filter(RaffleTicket.raffle_id == rid).delete()
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return "", 204
+
+
+@app.route("/api/admin/raffles/<int:rid>/status", methods=["POST"])
+@locked
+def admin_raffle_status(rid):
+    require_admin()
+    data = request.get_json(force=True, silent=True) or {}
+    target = (data.get("status") or "").strip()
+    if target not in ("active", "draft", "cancelled"):
+        abort(400, description="Некорректный статус")
+    raffles = load_raffles()
+    r = _find_raffle(raffles, rid)
+    if not r:
+        abort(404, description="Розыгрыш не найден")
+    if r.get("status") == "finished":
+        abort(400, description="Розыгрыш уже проведён")
+    if target == "active":
+        end = _parse_iso(r.get("end_at"))
+        if not end or end <= _now_utc():
+            abort(400, description="Дата окончания уже прошла — измените её, чтобы запустить розыгрыш")
+        other = next((x for x in raffles if x.get("status") == "active" and x.get("id") != rid), None)
+        if other:
+            abort(400, description=f"Уже идёт розыгрыш «{other.get('title')}». Завершите или остановите его, "
+                                   f"затем запускайте новый")
+    r["status"] = target
+    save_raffles(raffles)
+    return jsonify(_admin_raffle_view(r))
+
+
+@app.route("/api/admin/raffles/<int:rid>/tickets", methods=["GET"])
+def admin_raffle_tickets(rid):
+    require_admin()
+    _raffle_or_404(rid)
+    with DocSession() as db:
+        rows = (db.query(RaffleTicket).filter(RaffleTicket.raffle_id == rid)
+                .order_by(RaffleTicket.number.desc()).limit(5000).all())
+        tickets = [_ticket_dict(t) for t in rows]
+    people = {}
+    for t in tickets:
+        if t["status"] != "active":
+            continue
+        p = people.setdefault(_pkey(t), {"telegram_id": t["telegram_id"], "name": t["name"], "username": t["username"],
+                                        "numbers": [], "orders": set()})
+        p["numbers"].append(t["number"])
+        if t["order_id"]:
+            p["orders"].add(t["order_id"])
+        p["name"] = p["name"] or t["name"]
+        p["username"] = p["username"] or t["username"]
+    participants = sorted(({**p, "numbers": sorted(p["numbers"]), "orders": sorted(p["orders"]), "count": len(p["numbers"])}
+                           for p in people.values()), key=lambda p: -p["count"])
+    return jsonify({"tickets": tickets, "participants": participants})
+
+
+@app.route("/api/admin/raffles/<int:rid>/tickets", methods=["POST"])
+@locked
+def admin_raffle_add_tickets(rid):
+    """Ручная выдача билетов (покупка «вживую», бонус, компенсация)."""
+    require_admin()
+    r = _raffle_or_404(rid)
+    if r.get("status") in ("finished", "cancelled"):
+        abort(400, description="Розыгрыш завершён — билеты выдавать нельзя")
+    data = request.get_json(force=True, silent=True) or {}
+    count = _to_int(data.get("count"), "Количество билетов", 1, 100, default=1)
+    tg = None
+    if data.get("telegram_id") not in (None, ""):
+        tg = _to_int(data.get("telegram_id"), "Telegram ID", 1, 10**15)
+    name = (data.get("name") or "").strip()[:120]
+    username = (data.get("username") or "").strip().lstrip("@")[:64]
+    if tg and not name:
+        for o in sorted(load_orders(), key=lambda x: -x.get("id", 0)):
+            if o.get("customer_chat_id") == tg:
+                name, username = o.get("name") or "", username or (o.get("customer_username") or "")
+                break
+    if not name and not tg:
+        abort(400, description="Укажите имя участника или его Telegram ID")
+    note = (data.get("note") or "").strip()[:200] or "Выдан администратором"
+    nums = []
+    with DocSession() as db:
+        try:
+            for _ in range(count):
+                t = RaffleTicket(raffle_id=rid, number=_next_ticket_number(db, rid), telegram_id=tg, order_id=None,
+                                 source="manual", status="active", note=note, name=name, username=username)
+                db.add(t)
+                db.flush()
+                nums.append(t.number)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    if tg and data.get("notify", True):
+        _notify_tickets(r, tg, nums)
+    return jsonify({"ok": True, "numbers": nums}), 201
+
+
+@app.route("/api/admin/raffles/<int:rid>/tickets/<int:tid>", methods=["PUT"])
+@locked
+def admin_raffle_ticket_status(rid, tid):
+    require_admin()
+    r = _raffle_or_404(rid)
+    if r.get("status") == "finished":
+        abort(400, description="Розыгрыш уже проведён — билеты менять нельзя")
+    data = request.get_json(force=True, silent=True) or {}
+    status = data.get("status")
+    if status not in ("active", "void"):
+        abort(400, description="Некорректный статус билета")
+    with DocSession() as db:
+        try:
+            t = db.query(RaffleTicket).filter(RaffleTicket.id == tid, RaffleTicket.raffle_id == rid).first()
+            if not t:
+                abort(404, description="Билет не найден")
+            t.status = status
+            if data.get("note"):
+                t.note = str(data["note"]).strip()[:200]
+            elif status == "void":
+                t.note = ((t.note or "") + " · аннулирован администратором").strip(" ·")[:250]
+            db.commit()
+            return jsonify(_ticket_dict(t))
+        except Exception:
+            db.rollback()
+            raise
+
+
+@app.route("/api/admin/raffles/<int:rid>/backfill", methods=["POST"])
+@locked
+def admin_raffle_backfill(rid):
+    """Выдать билеты за уже принятые заказы, оформленные в период розыгрыша (повторный вызов ничего не дублирует)."""
+    require_admin()
+    r = _raffle_or_404(rid)
+    if r.get("status") not in ("draft", "active"):
+        abort(400, description="Розыгрыш завершён или отменён")
+    issued = 0
+    with DocSession() as db:
+        try:
+            for o in sorted(load_orders(), key=lambda x: x.get("id", 0)):
+                if o.get("status") in ACCEPTED_STATUSES:
+                    issued += len(_sync_order_for_raffle(db, r, o))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return jsonify({"ok": True, "issued": issued})
+
+
+@app.route("/api/admin/raffles/<int:rid>/draw", methods=["POST"])
+def admin_raffle_draw(rid):
+    require_admin()
+    try:
+        r = raffle_draw(rid)
+    except (ValueError, LookupError) as e:
+        _fail(e)
+    return jsonify(_admin_raffle_view(r))
+
+
+@app.route("/api/admin/raffles/<int:rid>/reroll", methods=["POST"])
+def admin_raffle_reroll(rid):
+    require_admin()
+    data = request.get_json(force=True, silent=True) or {}
+    place = _to_int(data.get("place"), "Место", 1, 10, default=0)
+    try:
+        r = raffle_reroll(rid, place, data.get("reason") or "")
+    except (ValueError, LookupError) as e:
+        _fail(e)
+    return jsonify(_admin_raffle_view(r))
+
+
+@app.route("/api/admin/raffles/<int:rid>/winners/<int:place>", methods=["PUT"])
+@locked
+def admin_raffle_winner_flag(rid, place):
+    """Отметка «приз выдан»."""
+    require_admin()
+    data = request.get_json(force=True, silent=True) or {}
+    raffles = load_raffles()
+    r = _find_raffle(raffles, rid)
+    w = next((x for x in (r or {}).get("winners") or [] if x.get("place") == place), None)
+    if not w:
+        abort(404, description="Победитель не найден")
+    w["delivered"] = bool(data.get("delivered"))
+    save_raffles(raffles)
+    return jsonify(_admin_raffle_view(r))
+
+
+# ---------- Telegram: /raffle ----------------------------------------------
+
+@bot.message_handler(commands=["raffle", "tickets", "giveaway"])
+def cmd_raffle(message: types.Message):
+    r = raffle_featured(load_raffles())
+    if not r:
+        bot.send_message(message.chat.id, "🎁 Сейчас розыгрышей нет. Загляните позже — мы обязательно что-нибудь придумаем!",
+                         reply_markup=_open_app_markup("🛍 Открыть магазин"))
+        return
+    uid = message.from_user.id if message.from_user else None
+    pub = raffle_public(r, uid)
+    prizes = "\n".join(f"{RAFFLE_MEDALS.get(p['place'], '🏆')} {_prize_line(p)}" for p in pub["prizes"])
+    if pub["phase"] == "finished":
+        wl = "\n".join(f"{RAFFLE_MEDALS.get(w['place'], '🏆')} билет №{w['ticket_number']} — {w['name']}"
+                       for w in pub["winners"] if w.get("ticket_number") is not None)
+        text = f"🎁 Итоги розыгрыша «{pub['title']}»\n\n{wl}"
+    else:
+        rule = (f"За покупку от {fmt_price(pub['min_amount'])} — 1 билет" if pub["mode"] == "per_order"
+                else f"1 билет за каждые {fmt_price(pub['min_amount'])} в заказе")
+        mine = ", ".join(f"№{t['number']}" for t in pub["my_tickets"]) or "пока нет"
+        text = (f"🎁 {pub['title']}\n\n{prizes}\n\n🎟 {rule}\n⏰ Итоги: {_fmt_dt(pub['end_at'])}\n"
+                f"Участников: {pub['participants']} · билетов: {pub['tickets_total']}\n\nВаши билеты: {mine}")
+    bot.send_message(message.chat.id, text, reply_markup=_open_app_markup())
+
+
 @app.route(f"/webhook/{BOT_TOKEN}", methods=["POST"])
 def webhook():
     if request.headers.get("content-type") != "application/json":
@@ -3615,6 +4496,7 @@ def setup_webhook():
 
 setup_webhook()
 setup_bot_profile()
+threading.Thread(target=_raffle_loop, daemon=True).start()     # авто-розыгрыш по таймеру
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))

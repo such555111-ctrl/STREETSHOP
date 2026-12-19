@@ -2676,14 +2676,15 @@ def cmd_start(message: types.Message):
         )
 
     caption = (
-        "🎄 *STREET SHOP* ❄️\n\n"
-        "🎅 *С наступающим Новым годом!* Тёплых и ярких праздников ✨\n\n"
-        "*Вейп шоп. На рынке с 2021 года.*\n"
-        "Максимально доступные цены, регулярные акции и эксклюзивные предложения.\n"
-        "🚚 Доставка: Заволжск — бесплатно, Коротиха — 100 ₽, Заречный — 150 ₽\n"
-        f"💬 Вопросы и заказы: {CONTACT_TEXT}\n\n"
-        "Нажмите кнопку ниже, чтобы открыть каталог и оформить заказ.\n"
-        "_18+_"
+        "👋 Всем привет, друзья! Рады видеть вас в нашем магазине!\n\n"
+        "Добро пожаловать на официальный BOT-канал нашего магазина STREETSHOP ! 💨\n\n"
+        "Здесь вы всегда сможете найти:\n"
+        "🔥 Актуальные новинки и поступления;\n"
+        "💧 Ассортимент и подробную информацию о товарах;\n"
+        "🎁 Акции, специальные предложения и розыгрыши;\n\n"
+        "Мы постоянно работаем над тем, чтобы делать ваш опыт покупок максимально удобным и приятным.\n\n"
+        "Спасибо, что выбираете нас и остаетесь с нами! ❤️\n\n"
+        "Устраивайтесь поудобнее — впереди много интересного! 🚀"
     )
     photo = _brand_bytes("hero_bot.jpg")
     if photo:
@@ -3788,9 +3789,34 @@ def _sync_order_for_raffle(db, r, o):
     return sorted(new_numbers)
 
 
+def _split_tg_text(text, limit=4000):
+    """Telegram не принимает сообщения длиннее 4096 символов — режем по строкам (нужно при большом числе призов)."""
+    text = str(text)
+    if len(text) <= limit:
+        return [text]
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + len(line) + 1 > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts
+
+
 def _tg_send(chat_id, text, markup=None):
     try:
-        bot.send_message(chat_id, text, reply_markup=markup)
+        chunks = _split_tg_text(text)
+        for i, chunk in enumerate(chunks):
+            bot.send_message(chat_id, chunk, reply_markup=markup if i == len(chunks) - 1 else None)
     except Exception as e:
         log.warning("Розыгрыш: не удалось отправить сообщение %s: %s", chat_id, e)
 
@@ -4139,8 +4165,6 @@ def sanitize_raffle(data, existing=None):
     prizes_raw = data.get("prizes")
     if not isinstance(prizes_raw, list) or not prizes_raw:
         abort(400, description="Добавьте хотя бы один приз")
-    if len(prizes_raw) > 10:
-        abort(400, description="Не больше 10 призов")
     prizes = []
     for i, p in enumerate(prizes_raw, 1):
         ptitle = ((p or {}).get("title") or "").strip()

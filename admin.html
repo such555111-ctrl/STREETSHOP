@@ -2259,7 +2259,7 @@ function renderRfPrizes(){
   document.querySelectorAll('[data-rp]').forEach(inp => inp.oninput = () => { const [k, i] = inp.dataset.rp.split(':'); rfPrizes[Number(i)][k] = inp.value; });
   document.querySelectorAll('[data-rp-del]').forEach(b => b.onclick = () => { rfPrizes.splice(Number(b.dataset.rpDel), 1); renderRfPrizes(); });
 }
-document.getElementById('rfAddPrize').onclick = () => { if (rfPrizes.length >= 10) return; rfPrizes.push({ title:'', sum:'' }); renderRfPrizes(); };
+document.getElementById('rfAddPrize').onclick = () => { rfPrizes.push({ title:'', sum:'' }); renderRfPrizes(); };
 
 function openRaffleModal(id){
   rfEditingId = id || null;
